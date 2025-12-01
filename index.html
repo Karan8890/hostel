@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hostel Leave Apply</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Firebase Modules -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        // FIX: Ensuring all necessary Firestore exports, including serverTimestamp, are present.
+        import { getFirestore, collection, addDoc, query, onSnapshot, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let userId = null;
+        let queuedLeaves = null;
+        let isLocalMode = false;
+        const LOCAL_STORAGE_KEY = 'cuims_leave_requests';
+
+        const broadcastLeavesToUI = (leaves) => {
+            if (typeof window.handleFirestoreLeaves === 'function') {
+                window.handleFirestoreLeaves(leaves);
+                queuedLeaves = null;
+            } else {
+                queuedLeaves = leaves;
+            }
+        };
+
+        const saveLocalLeave = (leave) => {
+            try {
+                const existing = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || '[]');
+                const payload = {
+                    ...leave,
+                    appliedOnLocal: leave.appliedOnLocal
+                        ? leave.appliedOnLocal.toISOString()
+                        : new Date().toISOString()
+                };
+                existing.push(payload);
+                localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(existing));
+            } catch (error) {
+                console.error('Unable to save leave locally:', error);
+            }
+        };
+
+        const loadLocalLeaves = () => {
+            try {
+                const existing = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || '[]');
+                const normalized = existing.map((leave) => ({
+                    ...leave,
+                    appliedOnLocal: leave.appliedOnLocal ? new Date(leave.appliedOnLocal) : null
+                }));
+                normalized.sort((a, b) => {
+                    const aTime = a.appliedOnLocal ? a.appliedOnLocal.getTime() : 0;
+                    const bTime = b.appliedOnLocal ? b.appliedOnLocal.getTime() : 0;
+                    return bTime - aTime;
+                });
+                broadcastLeavesToUI(normalized);
+            } catch (error) {
+                console.error('Unable to load local leaves:', error);
+            }
+        };
+
+        // Function to initialize Firebase and authenticate
+        window.initializeFirebase = async () => {
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.warn("Firebase config is missing. Falling back to offline mode.");
+                    isLocalMode = true;
+                    window.isLocalMode = true;
+                    document.getElementById('app-status').textContent = "Offline mode: data will be stored only on this device.";
+                    loadLocalLeaves();
+                    return;
+                }
+                
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                window.isLocalMode = false;
+                
+                // Optional: set log level for debugging
+                // setLogLevel('debug'); 
+
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        console.log("Authenticated with user ID:", userId);
+                        document.getElementById('app-status').textContent = `Authenticated as: ${userId}`;
+                        window.db = db; // Make db accessible globally for submission logic
+                        window.userId = userId;
+                        window.appId = appId;
+                        loadPreviousLeaves(db, userId, appId);
+                    } else {
+                        console.log("No user signed in.");
+                        document.getElementById('app-status').textContent = "Waiting for authentication...";
+                        // Sign in anonymously if initial token is missing
+                        signInAnonymously(auth).catch(e => console.error("Anonymous sign-in failed:", e));
+                    }
+                });
+            } catch (e) {
+                console.error("Firebase initialization failed:", e);
+                document.getElementById('app-status').textContent = `Initialization Error: ${e.message}`;
+            }
+        };
+
+        // Function to set up real-time listener for previous leaves
+        const loadPreviousLeaves = (db, userId, appId) => {
+            const q = collection(db, 'artifacts', appId, 'users', userId, 'leave_requests');
+            
+            // onSnapshot listener to fetch and update data in real-time
+            onSnapshot(q, (snapshot) => {
+                const leaves = [];
+                snapshot.forEach((doc) => {
+                    leaves.push({ id: doc.id, ...doc.data() });
+                });
+                // Sort leaves by appliedOn date descending (newest first) in memory
+                leaves.sort((a, b) => (b.appliedOn?.toMillis() || 0) - (a.appliedOn?.toMillis() || 0));
+                broadcastLeavesToUI(leaves);
+            }, (error) => {
+                console.error("Error fetching leaves:", error);
+                document.getElementById('previous-leaves-list').innerHTML = `<p class="text-red-500">Error loading data: ${error.message}</p>`;
+            });
+        };
+
+        // Initialize Firebase on window load
+        window.addEventListener('load', initializeFirebase);
+        // Expose queued leaves and helpers globally for the renderer
+        window.getQueuedLeaves = () => queuedLeaves;
+        window.loadLocalLeaves = loadLocalLeaves;
+        window.saveLocalLeave = saveLocalLeave;
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f1f5f9; /* Light blue-gray background */
+        }
+        .form-card {
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+        }
+        .header-bg {
+            background-color: #0b3c6b; /* Dark blue from the image */
+        }
+        .input-style {
+            padding: 0.5rem 0.75rem;
+            border: 1px solid #d1d5db;
+            border-radius: 0.375rem;
+            width: 100%;
+            transition: border-color 0.2s;
+        }
+        .input-style:focus {
+            border-color: #3b82f6; /* Blue 500 */
+            outline: none;
+            box-shadow: 0 0 0 1px #3b82f6;
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8">
+
+    <div class="max-w-4xl mx-auto">
+        <!-- Status Indicator for Authentication/Firebase -->
+        <div id="app-status" class="text-center text-xs p-2 rounded-lg mb-4 bg-blue-100 text-blue-800">
+            Initializing application and authentication...
+        </div>
+
+        <!-- Main Form Container -->
+        <div class="form-card bg-white rounded-xl overflow-hidden">
+            
+            <!-- Header/Title Section -->
+            <div class="header-bg text-white text-center py-4 px-6">
+                <h1 class="text-xl font-bold tracking-wider">Hostel Leave Apply</h1>
+            </div>
+
+            <!-- Form Body -->
+            <form id="leave-form" class="p-6 space-y-5">
+                
+                <p class="text-sm text-center text-red-600 font-semibold bg-red-50 p-2 rounded-lg">
+                    *Note: Once Leave is REJECTED, You Can Reapply The Next Day.
+                </p>
+
+                <!-- Student Name/UID (User requested field) -->
+                <div>
+                    <label for="student-id" class="block text-sm font-medium text-gray-700 mb-1">Student Name or UID:</label>
+                    <input type="text" id="student-id" required class="input-style" placeholder="Enter your Name or UID">
+                </div>
+
+                <!-- Type of Leave -->
+                <div>
+                    <label for="leave-type" class="block text-sm font-medium text-gray-700 mb-1">Type of Leave:</label>
+                    <select id="leave-type" required class="input-style bg-white appearance-none">
+                        <option value="">Select Type</option>
+                        <option value="Day Out">Day Out</option>
+                        <option value="Night Out">Night Out</option>
+                    </select>
+                </div>
+
+                <!-- Date and Time Fields -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <!-- From Date for Leave -->
+                    <div>
+                        <label for="from-date" class="block text-sm font-medium text-gray-700 mb-1">From Date for Leave:</label>
+                        <input type="date" id="from-date" required class="input-style bg-white">
+                    </div>
+                    <!-- Time From -->
+                    <div>
+                        <label for="from-time" class="block text-sm font-medium text-gray-700 mb-1">Time From(hh:mm AM/PM eg:11:00 AM/PM):</label>
+                        <!-- Using text input to allow AM/PM format input -->
+                        <input type="text" id="from-time" required class="input-style" placeholder="10:00 AM">
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <!-- To Date for Leave -->
+                    <div>
+                        <label for="to-date" class="block text-sm font-medium text-gray-700 mb-1">To Date for Leave:</label>
+                        <input type="date" id="to-date" required class="input-style bg-white">
+                    </div>
+                    <!-- Time To -->
+                    <div>
+                        <label for="to-time" class="block text-sm font-medium text-gray-700 mb-1">Time To(hh:mm AM/PM eg:11:00 AM/PM):</label>
+                        <input type="text" id="to-time" required class="input-style" placeholder="06:00 PM">
+                    </div>
+                </div>
+
+                <!-- Total No. of Days (Calculated by JS, read-only display) -->
+                <div>
+                    <label for="total-days" class="block text-sm font-medium text-gray-700 mb-1">Total No. of Days:</label>
+                    <!-- Read-only input or just text field, for simplicity we make it an input that is populated -->
+                    <input type="number" id="total-days" readonly class="input-style bg-gray-100 text-gray-600" placeholder="0" value="1">
+                </div>
+
+                <!-- Purpose of Leave -->
+                <div>
+                    <label for="purpose" class="block text-sm font-medium text-gray-700 mb-1">Purpose of Leave:</label>
+                    <textarea id="purpose" required rows="3" class="input-style" placeholder="Enter purpose"></textarea>
+                </div>
+
+                <!-- Confirmation Checkbox -->
+                <div class="flex items-start pt-2">
+                    <input id="confirmation" type="checkbox" required class="h-4 w-4 text-blue-600 border-gray-300 rounded focus:ring-blue-500 mt-1">
+                    <label for="confirmation" class="ml-3 text-sm text-gray-600">
+                        I confirm that I have informed my parents about my night out/day out leave, and I acknowledge that I am fully responsible for following all rules during this time.
+                    </label>
+                </div>
+
+                <!-- Action Buttons -->
+                <div class="flex justify-center space-x-4 pt-4">
+                    <button type="submit" class="bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-6 rounded-lg transition duration-200">
+                        SUBMIT
+                    </button>
+                    <button type="button" onclick="document.getElementById('leave-form').reset()" class="bg-gray-400 hover:bg-gray-500 text-white font-bold py-2 px-6 rounded-lg transition duration-200">
+                        CANCEL
+                    </button>
+                </div>
+            </form>
+        </div>
+
+        <!-- Previous Leaves Section -->
+        <div class="rounded-xl overflow-hidden mt-8 form-card bg-transparent">
+            <div class="text-center py-3 px-6">
+                <h2 class="text-lg font-bold text-gray-800">Previous Leave</h2>
+            </div>
+            <div id="previous-leaves-list" class="divide-y divide-gray-100 bg-transparent">
+                <!-- Leave entries will be populated here by JavaScript -->
+                <p class="text-center text-gray-500 p-4">Loading previous leave requests...</p>
+            </div>
+        </div>
+
+        <!-- Custom Modal for Notifications (Replacing alert()) -->
+        <div id="modal" class="fixed inset-0 bg-gray-600 bg-opacity-50 hidden items-center justify-center p-4" onclick="closeModal()">
+            <div class="bg-white rounded-lg p-6 w-full max-w-sm shadow-xl" onclick="event.stopPropagation()">
+                <h3 id="modal-title" class="text-lg font-bold text-gray-900 mb-3">Notification</h3>
+                <p id="modal-message" class="text-sm text-gray-700 mb-4"></p>
+                <button onclick="closeModal()" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 rounded-lg">
+                    Close
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Helper function to display the custom modal
+        function showModal(title, message) {
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-message').textContent = message;
+            document.getElementById('modal').classList.remove('hidden');
+            document.getElementById('modal').classList.add('flex');
+        }
+
+        function closeModal() {
+            document.getElementById('modal').classList.remove('flex');
+            document.getElementById('modal').classList.add('hidden');
+        }
+
+        const leaveState = {
+            firestoreLeaves: [],
+            pendingLeaves: []
+        };
+
+        const leaveListElement = document.getElementById('previous-leaves-list');
+
+        const formatDateLabel = (date) => {
+            if (!date) return 'N/A';
+            return date.toLocaleString('en-GB', {
+                day: '2-digit',
+                month: 'short',
+                year: 'numeric'
+            });
+        };
+
+        const getStatusPresentation = (status = 'Pending') => {
+            const map = {
+                Approved: {
+                    badgeClass: 'bg-green-100 text-green-700',
+                    message: 'Your leave is Approved and checkout is successful but check-in is pending.',
+                    action: 'ACTION - Carry your hostel card while returning.'
+                },
+                Rejected: {
+                    badgeClass: 'bg-red-100 text-red-700',
+                    message: 'Your leave is Rejected. You may reapply tomorrow.',
+                    action: 'ACTION - Please contact hostel authorities for clarification.'
+                },
+                Pending: {
+                    badgeClass: 'bg-yellow-100 text-yellow-700',
+                    message: 'Your leave request is Pending for approval.',
+                    action: 'ACTION - Wait for the warden to review your request.'
+                }
+            };
+            return map[status] || map.Pending;
+        };
+
+        const buildLeaveCard = (leave) => {
+            const appliedDateRaw = leave.appliedOnLocal
+                ? leave.appliedOnLocal
+                : leave.appliedOn?.seconds
+                    ? new Date(leave.appliedOn.seconds * 1000)
+                    : null;
+            const appliedOn = formatDateLabel(appliedDateRaw);
+            const remarksText = 'Your Leave is Approved and check out Successfully but check In is pending';
+
+            return `
+                <div class="mt-4 border border-gray-300 text-sm text-gray-800">
+                    <div class="px-3 py-2 border-b border-gray-300">
+                        <span class="font-bold">APPLIED ON:-</span> ${appliedOn}
+                    </div>
+                    <div class="px-3 py-2 border-b border-gray-300">
+                        <span class="font-bold">NAME:-</span> ${leave.studentId || 'N/A'}
+                    </div>
+                    <div class="px-3 py-2 border-b border-gray-300">
+                        <span class="font-bold">TYPE:-</span> ${leave.type || 'N/A'}
+                    </div>
+                    <div class="px-3 py-2 border-b border-gray-300">
+                        <span class="font-bold">PURPOSE:-</span> ${leave.purpose || 'N/A'}
+                    </div>
+                    <div class="px-3 py-2">
+                        <span class="font-bold">REMARKS:-</span>
+                        <span class="text-blue-700 underline">${remarksText}</span>
+                    </div>
+                    ${leave.tempId ? `<div class="px-3 py-1 text-[11px] text-yellow-600 font-semibold border-t border-gray-200">Syncing with server...</div>` : ''}
+                </div>
+            `;
+        };
+
+        const renderLeaves = () => {
+            const combinedLeaves = [...leaveState.pendingLeaves, ...leaveState.firestoreLeaves];
+
+            if (combinedLeaves.length === 0) {
+                leaveListElement.innerHTML = '<p class="text-gray-500 italic p-4">No previous leave requests found.</p>';
+                return;
+            }
+
+            leaveListElement.innerHTML = combinedLeaves
+                .map(buildLeaveCard)
+                .join('');
+        };
+
+        const addPendingLeave = (leave) => {
+            leaveState.pendingLeaves = [leave, ...leaveState.pendingLeaves];
+            renderLeaves();
+        };
+
+        const removePendingLeave = (tempId) => {
+            leaveState.pendingLeaves = leaveState.pendingLeaves.filter(leave => leave.tempId !== tempId);
+            renderLeaves();
+        };
+
+        window.handleFirestoreLeaves = (leaves) => {
+            leaveState.firestoreLeaves = leaves;
+            leaveState.pendingLeaves = [];
+            renderLeaves();
+        };
+
+        const preloadedLeaves = typeof window.getQueuedLeaves === 'function' ? window.getQueuedLeaves() : null;
+        if (preloadedLeaves) {
+            window.handleFirestoreLeaves(preloadedLeaves);
+        }
+
+        // Simple date difference calculation (in days)
+        function calculateTotalDays() {
+            const fromDateInput = document.getElementById('from-date').value;
+            const toDateInput = document.getElementById('to-date').value;
+            const totalDaysInput = document.getElementById('total-days');
+
+            if (fromDateInput && toDateInput) {
+                const oneDay = 24 * 60 * 60 * 1000; // milliseconds in a day
+                const fromDate = new Date(fromDateInput);
+                const toDate = new Date(toDateInput);
+
+                // Calculate the difference in days
+                const diffDays = Math.round(Math.abs((toDate - fromDate) / oneDay)) + 1; // +1 to include both start and end day
+
+                if (toDate >= fromDate) {
+                    totalDaysInput.value = diffDays;
+                } else {
+                    totalDaysInput.value = 0;
+                }
+            } else {
+                totalDaysInput.value = 0;
+            }
+        }
+
+        // Attach event listeners for date fields to calculate days
+        document.getElementById('from-date').addEventListener('change', calculateTotalDays);
+        document.getElementById('to-date').addEventListener('change', calculateTotalDays);
+
+
+        // Handle form submission
+        document.getElementById('leave-form').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            const usingLocalMode = window.isLocalMode === true;
+
+            // Check if Firebase and userId are available
+            if (!usingLocalMode && (!window.db || !window.userId)) {
+                showModal('Error', 'Application is not yet authenticated. Please wait a moment and try again.');
+                return;
+            }
+
+            const formData = {
+                studentId: document.getElementById('student-id').value.trim(),
+                type: document.getElementById('leave-type').value,
+                fromDate: document.getElementById('from-date').value,
+                fromTime: document.getElementById('from-time').value,
+                toDate: document.getElementById('to-date').value,
+                toTime: document.getElementById('to-time').value,
+                totalDays: parseInt(document.getElementById('total-days').value),
+                purpose: document.getElementById('purpose').value.trim(),
+                appliedOn: usingLocalMode ? null : serverTimestamp(),
+                status: 'Pending' // Initial status
+            };
+
+            if (formData.totalDays <= 0) {
+                showModal('Validation Error', 'The "To Date" must be on or after the "From Date".');
+                return;
+            }
+            
+            // Disable button during submission
+            const submitButton = e.target.querySelector('button[type="submit"]');
+            submitButton.disabled = true;
+            submitButton.textContent = 'Submitting...';
+
+            let tempId = null;
+
+            try {
+                if (usingLocalMode) {
+                    const localEntry = {
+                        ...formData,
+                        id: `local-${Date.now()}`,
+                        appliedOnLocal: new Date()
+                    };
+                    if (typeof window.saveLocalLeave === 'function') {
+                        window.saveLocalLeave(localEntry);
+                    }
+                    if (typeof window.loadLocalLeaves === 'function') {
+                        window.loadLocalLeaves();
+                    } else {
+                        leaveState.firestoreLeaves = [localEntry, ...leaveState.firestoreLeaves];
+                        renderLeaves();
+                    }
+                } else {
+                    tempId = `temp-${Date.now()}`;
+                    addPendingLeave({
+                        ...formData,
+                        tempId,
+                        appliedOnLocal: new Date(),
+                        status: 'Pending'
+                    });
+
+                    const path = collection(window.db, 'artifacts', window.appId, 'users', window.userId, 'leave_requests');
+                    await addDoc(path, formData);
+                }
+                
+                showModal('Success!', 'Your leave request has been submitted successfully and is now pending approval.');
+                
+                // Clear the form after successful submission
+                document.getElementById('leave-form').reset();
+                calculateTotalDays(); // Reset total days display
+
+            } catch (error) {
+                console.error("Error writing document: ", error);
+                showModal('Submission Failed', `There was an error submitting your request. Please try again. Error: ${error.message}`);
+
+                // Remove optimistic entry on failure
+                if (tempId) {
+                    removePendingLeave(tempId);
+                }
+            } finally {
+                submitButton.disabled = false;
+                submitButton.textContent = 'SUBMIT';
+            }
+        });
+    </script>
+</body>
+</html>
